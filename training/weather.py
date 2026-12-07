@@ -106,6 +106,11 @@ def current(sim=None) -> dict:
     return {"friction": float(sim._friction), "noise": float(getattr(sim, "_wx_noise", DRY_NOISE))}
 
 
+def is_installed() -> bool:
+    """True if THIS process runs our weather (the stubs have been replaced)."""
+    return _es._Sim._update_friction is _patched_update_friction
+
+
 # ---------------------------------------------------------------------------
 # Sampling helpers
 # ---------------------------------------------------------------------------

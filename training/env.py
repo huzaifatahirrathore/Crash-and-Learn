@@ -17,6 +17,8 @@ per env), never DummyVecEnv with several envs.
 
 from __future__ import annotations
 
+import os
+
 import gymnasium as gym
 import numpy as np
 
@@ -106,6 +108,10 @@ class RacingEnv(gym.Env):
         """Curriculum hook, callable on every worker: vec_env.env_method('set_weather', cfg)."""
         weather.configure(config)
 
+    def weather_status(self) -> dict:
+        """Which process am I, is the weather patch active here, what is the weather now."""
+        return {"pid": os.getpid(), "patched": weather.is_installed(), **weather.current()}
+
     def _choose_map(self, forced: str | None, reseeded: bool) -> None:
         # Loading a track takes ~0.6 s, while an early (crashing) episode lasts a
         # fraction of that. Staying a few episodes on the same track keeps the CPU
@@ -128,10 +134,14 @@ class RacingEnv(gym.Env):
     def reset(self, *, seed: int | None = None, options: dict | None = None):
         super().reset(seed=seed)           # seeds self.np_random (map choice)
         options = options or {}
-        if seed is not None:
-            weather.seed(seed)             # same seed -> same weather timeline
         self._choose_map(options.get("map"), reseeded=seed is not None)
 
+        # Seed the weather AFTER the map is loaded: set_map() runs a hidden reset()
+        # that draws weather too, but only when the track actually changes. Seeding
+        # before it would give the same seed a different weather depending on
+        # whether the track was already loaded (caught by gymnasium's check_env).
+        if seed is not None:
+            weather.seed(seed)             # same seed -> same weather timeline
         E.reset(num_cars=1, seed=seed)     # patched reset: also draws the new weather
         obs, info = E.get_obs(0), E.get_step_info()
 
@@ -140,6 +150,7 @@ class RacingEnv(gym.Env):
         self.wall_hits = 0
         self.distance_m = 0.0
         self.total_reward = 0.0
+        self.reward_terms = {"progress": 0.0, "wall": 0.0, "steer": 0.0, "lap": 0.0, "dnf": 0.0}
         self.prev_action = np.zeros(F.ACTION_DIM, dtype=np.float32)
         return self.builder.reset(obs, info), self._info(None, info)
 
@@ -161,11 +172,16 @@ class RacingEnv(gym.Env):
         steer_change = abs(float(action[1] - self.prev_action[1]))
 
         # ---- reward ----
-        reward = self.w["progress_per_m"] * metres
-        reward += self.w["wall_hit"] * hit_wall
-        reward += self.w["steer_change"] * steer_change
-        reward += self.w["lap"] * lap_done
-        reward += self.w["dnf"] * (status == 0)
+        terms = {
+            "progress": self.w["progress_per_m"] * metres,
+            "wall": self.w["wall_hit"] * hit_wall,
+            "steer": self.w["steer_change"] * steer_change,
+            "lap": self.w["lap"] * lap_done,
+            "dnf": self.w["dnf"] * (status == 0),
+        }
+        reward = sum(terms.values())
+        for k, v in terms.items():          # per-episode breakdown, for debugging/TensorBoard
+            self.reward_terms[k] += v
 
         # ---- bookkeeping ----
         self.distance_m += metres
@@ -207,6 +223,7 @@ class RacingEnv(gym.Env):
             "dnf_reason": end if end in ("off_track", "stagnation") else None,
             "steps": self.steps,
             "episode_reward": self.total_reward,
+            "reward_terms": dict(self.reward_terms),
         }
 
     def close(self):
