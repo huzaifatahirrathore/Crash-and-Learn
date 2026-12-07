@@ -1,0 +1,216 @@
+"""env.py — the "driving school": a Gymnasium environment around the school simulator.
+
+The AI (policy) and this environment talk in a loop, 20 times per simulated second:
+    obs              = env.reset()            # start a race
+    obs, reward, ... = env.step(action)       # "here is what I do" -> "here is what happened"
+
+This file decides:
+  * WHAT the AI sees      -> features.py (123 numbers, shared with agent.py)
+  * WHAT the AI can do    -> 2 numbers in [-1, 1]: speed and steering (features.action_to_controls)
+  * WHAT counts as good   -> the reward (REWARD_WEIGHTS)
+  * WHEN a race stops     -> terminated (crash / DNF / finished) or truncated (time limit)
+
+IMPORTANT: env_simulation is a module with ONE global simulator per Python process.
+So: one RacingEnv per process. For parallel training use SubprocVecEnv (one process
+per env), never DummyVecEnv with several envs.
+"""
+
+from __future__ import annotations
+
+import gymnasium as gym
+import numpy as np
+
+import sim_path  # noqa: F401  (makes env_simulation importable)
+import env_simulation as E
+import features as F
+import weather
+
+# ---------------------------------------------------------------------------
+# Tracks
+# ---------------------------------------------------------------------------
+# Kept OUT of training, used only to test generalization ("can it drive a track it
+# has never seen?"). Chosen to cover different shapes: the longest track (Spa),
+# a short and narrow one (Oschersleben), a wide twisty one (Budapest), a mid one (Zandvoort).
+TEST_MAPS = ("Spa", "Oschersleben", "Budapest", "Zandvoort")
+ALL_MAPS = tuple(E.get_available_maps())                       # 24 tracks (incl. "example")
+TRAIN_MAPS = tuple(m for m in ALL_MAPS if m not in TEST_MAPS)  # 20 tracks
+
+# ---------------------------------------------------------------------------
+# Reward: all weights in one place so we can tune them
+# ---------------------------------------------------------------------------
+REWARD_WEIGHTS = {
+    "progress_per_m": 1.0,    # + per metre driven forward along the track (negative if backwards)
+    "wall_hit": -1.0,         # per step where the car hits a wall
+    "steer_change": -0.1,     # x |steering command now - steering command before|  (smooth driving)
+    "lap": 5.0,               # bonus per completed lap
+    "dnf": -10.0,             # off track or stuck for 10 s: race over
+}
+
+MAX_EPISODE_STEPS = 4000      # 200 s of race time (20 steps per second)
+
+
+def _track_length_m(csv_path: str) -> float:
+    """Length of the centerline in metres, computed like the simulator does.
+
+    progress_delta is "fraction of a lap"; times this length it becomes metres.
+    Same closing rule as env_simulation._Sim._set_waypoints: the CSV is an open
+    polyline whose last point sits one step before the first, so the closing
+    segment counts as part of the lap.
+    """
+    wpts = E._parse_centerline_csv(csv_path)  # the simulator's own CSV parser
+    if wpts.shape[0] >= 3:
+        gap = float(np.hypot(*(wpts[0] - wpts[-1])))
+        first_seg = float(np.hypot(*(wpts[1] - wpts[0])))
+        if 0.0 < gap <= 2.0 * max(first_seg, 1e-9):
+            wpts = np.vstack([wpts, wpts[0]])
+    return float(np.sum(np.hypot(*np.diff(wpts, axis=0).T)))
+
+
+class RacingEnv(gym.Env):
+    """One car, alone on a random track, under changing weather."""
+
+    metadata = {"render_modes": []}
+    _instances_in_process = 0   # guard: the simulator is a per-process singleton
+
+    def __init__(self, maps=TRAIN_MAPS, weather_config: weather.WeatherConfig | None = None,
+                 episodes_per_map: int = 5, max_steps: int = MAX_EPISODE_STEPS,
+                 reward_weights: dict | None = None):
+        super().__init__()
+        if RacingEnv._instances_in_process > 0:
+            raise RuntimeError("Only one RacingEnv per process (env_simulation is a global "
+                               "singleton). Use SubprocVecEnv for several envs.")
+        RacingEnv._instances_in_process += 1
+        self._closed = False
+
+        # Installed HERE (not only in train.py) so that it runs inside every
+        # SubprocVecEnv worker process: a monkey-patch only lives in one process.
+        weather.install(weather_config)
+
+        self.maps = tuple(maps)
+        self.episodes_per_map = max(1, int(episodes_per_map))
+        self.max_steps = int(max_steps)
+        self.w = dict(REWARD_WEIGHTS, **(reward_weights or {}))
+
+        # What the AI sees: 123 numbers, roughly in [-1, 1].
+        self.observation_space = gym.spaces.Box(-1.0, 1.0, shape=(F.OBS_SIZE,), dtype=np.float32)
+        # What the AI does: [speed, steering], each in [-1, 1].
+        self.action_space = gym.spaces.Box(-1.0, 1.0, shape=(F.ACTION_DIM,), dtype=np.float32)
+
+        self.builder = F.ObservationBuilder()
+        self._track_len: dict[str, float] = {}
+        self.map_name: str | None = None
+        self._episodes_on_map = 0
+
+    # ------------------------------------------------------------------
+    def set_weather(self, config: weather.WeatherConfig) -> None:
+        """Curriculum hook, callable on every worker: vec_env.env_method('set_weather', cfg)."""
+        weather.configure(config)
+
+    def _choose_map(self, forced: str | None, reseeded: bool) -> None:
+        # Loading a track takes ~0.6 s, while an early (crashing) episode lasts a
+        # fraction of that. Staying a few episodes on the same track keeps the CPU
+        # busy driving instead of loading maps.
+        if forced is not None:
+            name = forced
+        elif reseeded or self.map_name is None or self._episodes_on_map >= self.episodes_per_map:
+            name = str(self.np_random.choice(self.maps))
+        else:
+            name = self.map_name
+        if name != self.map_name:
+            E.set_map(name, num_cars=1)
+            self.map_name = name
+            self._episodes_on_map = 0
+            if name not in self._track_len:
+                self._track_len[name] = _track_length_m(E._WPT_PATH)
+        self._episodes_on_map += 1
+
+    # ------------------------------------------------------------------
+    def reset(self, *, seed: int | None = None, options: dict | None = None):
+        super().reset(seed=seed)           # seeds self.np_random (map choice)
+        options = options or {}
+        if seed is not None:
+            weather.seed(seed)             # same seed -> same weather timeline
+        self._choose_map(options.get("map"), reseeded=seed is not None)
+
+        E.reset(num_cars=1, seed=seed)     # patched reset: also draws the new weather
+        obs, info = E.get_obs(0), E.get_step_info()
+
+        self.steps = 0
+        self.laps = 0
+        self.wall_hits = 0
+        self.distance_m = 0.0
+        self.total_reward = 0.0
+        self.prev_action = np.zeros(F.ACTION_DIM, dtype=np.float32)
+        return self.builder.reset(obs, info), self._info(None, info)
+
+    # ------------------------------------------------------------------
+    def step(self, action):
+        action = np.clip(np.asarray(action, dtype=np.float32).reshape(F.ACTION_DIM), -1.0, 1.0)
+        target_speed, steering = F.action_to_controls(action)
+
+        E.apply_action(0, target_speed, steering)
+        E.simulation_step()
+        obs, info = E.get_obs(0), E.get_step_info()
+        self.steps += 1
+
+        # ---- what happened this step ----
+        metres = float(info["progress_delta"][0]) * self._track_len[self.map_name]
+        hit_wall = bool(info["collisions"]["wall"][0])
+        lap_done = bool(info["lap_complete"][0])
+        status = int(info["agent_status"][0])          # 0 DNF, 1 racing, 2 finished
+        steer_change = abs(float(action[1] - self.prev_action[1]))
+
+        # ---- reward ----
+        reward = self.w["progress_per_m"] * metres
+        reward += self.w["wall_hit"] * hit_wall
+        reward += self.w["steer_change"] * steer_change
+        reward += self.w["lap"] * lap_done
+        reward += self.w["dnf"] * (status == 0)
+
+        # ---- bookkeeping ----
+        self.distance_m += metres
+        self.wall_hits += int(hit_wall)
+        self.laps = int(obs["lap_count"])
+        self.prev_action = action
+        self.total_reward += reward
+
+        # ---- end of episode? ----
+        # terminated: the race itself is over (DNF or finished): nothing comes after.
+        # truncated:  we stop for time; the race could have continued (the algorithm
+        #             then still values the future instead of treating it as zero).
+        terminated = status != 1
+        truncated = (not terminated) and self.steps >= self.max_steps
+
+        if status == 0:
+            end = "stagnation" if info["stagnation"][0] else "off_track"
+        elif status == 2:
+            end = "finished"
+        elif truncated:
+            end = "time_limit"
+        else:
+            end = None
+
+        # After a DNF/finish the simulator moves the car far off the map, so this
+        # last observation is meaningless; it is never used to choose an action.
+        return self.builder.step(obs, info, action), float(reward), terminated, truncated, \
+            self._info(end, info)
+
+    # ------------------------------------------------------------------
+    def _info(self, end: str | None, info: dict) -> dict:
+        return {
+            "map": self.map_name,
+            "laps": self.laps,
+            "wall_hits": self.wall_hits,
+            "distance_m": self.distance_m,
+            "friction": float(info["friction_current"]),
+            "end_reason": end,                                    # None while racing
+            "dnf_reason": end if end in ("off_track", "stagnation") else None,
+            "steps": self.steps,
+            "episode_reward": self.total_reward,
+        }
+
+    def close(self):
+        if not self._closed:
+            self._closed = True
+            RacingEnv._instances_in_process -= 1
+        super().close()
