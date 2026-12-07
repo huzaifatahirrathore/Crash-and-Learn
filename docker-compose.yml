@@ -1,0 +1,26 @@
+# Crash&Learn — training services (repo root)
+#
+# The school's own services stay in simulation/docker-compose.yml.
+# This file adds a "train" service that sees the WHOLE repo at /repo,
+# so code in training/ can import simulation/env_simulation.py.
+#
+#   docker compose build train
+#   docker compose run --rm train bash
+
+services:
+  train:
+    build:
+      context: ./training
+      dockerfile: Dockerfile
+    image: crashlearn-train:latest
+    volumes:
+      - .:/repo
+    working_dir: /repo
+    # Run as your own user, so files written to /repo (models, logs) belong
+    # to you on the host instead of root.
+    user: "${UID:-1000}:${GID:-1000}"
+    environment:
+      MPLBACKEND: Agg
+      HOME: /tmp                        # writable home for a non-root user
+      NUMBA_CACHE_DIR: /tmp/numba_cache # numba JIT cache outside the repo
+    command: bash
