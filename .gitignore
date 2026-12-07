@@ -1,0 +1,9 @@
+# Python / numba caches (regenerated automatically)
+__pycache__/
+*.pyc
+*.nbi
+*.nbc
+
+# Generated race recordings and training logs
+recordings/
+logs/
