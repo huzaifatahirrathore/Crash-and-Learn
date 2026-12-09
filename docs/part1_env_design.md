@@ -249,26 +249,33 @@ bootstrapping (5.1). The limit can be raised once the policy drives full laps re
 
 ### 6.1 Tracks
 
+Following our instructor's guidance, the policy trains on **only 4 tracks** and is tested on tracks it
+has never seen. The selection and its justification are in `part1_track_selection.md`.
+
 | Set | Tracks | Purpose |
 |---|---|---|
-| Training (20) | all others, including `example` and Montreal | learning |
-| Test (4) | Spa, Oschersleben, Budapest, Zandvoort | never seen in training: measures generalisation |
+| Training (4) | Montreal, Monza, YasMarina, MoscowRaceway | learning: chosen to be as different as possible |
+| Evaluation during training (4) | BrandsHatch, IMS, Spa, Oschersleben | never trained on: one race each every 100,000 steps, same seed each time |
+| Final test (20) | all tracks except the 4 training tracks | never trained on: the generalisation exam |
 
-The tournament can use any of the 24 circuits. Evaluating on unseen tracks tells us whether the policy
-has learned to *read the road* rather than memorise specific tracks. The test set covers different
-profiles: the longest track (Spa), a short and narrow one (Oschersleben), a wide and twisty one
-(Budapest) and a medium one (Zandvoort). Montreal, the narrowest track (1.44 m), is kept in training
-because no other track is as narrow.
+The tournament can use any of the 24 circuits. Measuring performance on tracks never used for training
+tells us whether the policy has learned to *read the road* rather than memorise specific tracks.
+`train.py` refuses to start if an evaluation track is also in the training set.
 
-A track is drawn at random and kept for 5 consecutive episodes. Loading a track takes about 0.6 s, while
-early (crashing) episodes last only a few seconds of computation. Switching tracks at every episode would
-spend most of the CPU time loading maps.
+**Track switching.** Loading a track takes about 0.5 s, and the parallel workers advance in lockstep: while
+one worker loads a track, all the others wait. Each worker therefore stays on its track for 50,000 steps
+before moving to a different one. Variety within each PPO update comes from the workers instead: with
+8 workers, worker *i* starts on training track *i* mod 4, so every update contains experience from all
+4 tracks. A random starting assignment left one track (Montreal) entirely unused in a test run, which is
+why the first track is assigned rather than drawn.
 
 ### 6.2 Weather
 
 Friction and LiDAR noise change during each episode, at random moments (see `part1_setup_and_weather.md`).
-The environment exposes `set_weather()`, callable on every parallel worker, so training can follow a
-curriculum: dry first, then light rain, then the full ranges.
+Training uses the full tournament ranges by default, on all 4 training tracks. Evaluation also uses
+random weather, drawn from a fixed seed so that every evaluation faces exactly the same conditions.
+The environment exposes `set_weather()`, callable on every parallel worker, so training can also follow
+a curriculum: dry first, then light rain, then the full ranges.
 
 ### 6.3 Parallel workers
 

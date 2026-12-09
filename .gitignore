@@ -7,3 +7,9 @@ __pycache__/
 # Generated race recordings and training logs
 recordings/
 logs/
+
+# Training runs (checkpoints, TensorBoard logs, videos)
+training/runs/
+
+# Numba compile cache (speeds up start-up)
+training/.numba_cache/

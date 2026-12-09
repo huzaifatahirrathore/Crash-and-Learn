@@ -22,5 +22,37 @@ services:
     environment:
       MPLBACKEND: Agg
       HOME: /tmp                        # writable home for a non-root user
-      NUMBA_CACHE_DIR: /tmp/numba_cache # numba JIT cache outside the repo
+      NUMBA_CACHE_DIR: /repo/training/.numba_cache # compiled simulator, kept between runs (git-ignored)
     command: bash
+
+  # Live, interactive race replay in a window on your desktop (school's viz_replay.py).
+  #   xhost +SI:localuser:$(whoami)        (once per login: lets YOUR user's containers draw on screen)
+  #   docker compose run --rm viewer --npz training/runs/<run>/videos/<race>.npz --follow
+  # network_mode host: Docker here is the snap package, whose private /tmp hides the
+  # usual /tmp/.X11-unix socket. Sharing the host network reaches the X server through
+  # its abstract socket instead, which lives in the network namespace.
+  viewer:
+    image: crashlearn-train:latest
+    network_mode: host
+    volumes:
+      - .:/repo
+    working_dir: /repo
+    user: "${UID:-1000}:${GID:-1000}"
+    environment:
+      DISPLAY: "${DISPLAY:-:0}"
+      HOME: /tmp
+    entrypoint: ["python", "simulation/viz_replay.py"]
+
+  # Training curves in the browser: http://localhost:6006
+  #   docker compose up -d tensorboard      (stop: docker compose stop tensorboard)
+  tensorboard:
+    image: crashlearn-train:latest
+    volumes:
+      - .:/repo
+    working_dir: /repo
+    user: "${UID:-1000}:${GID:-1000}"
+    environment:
+      HOME: /tmp
+    ports:
+      - "6006:6006"
+    command: tensorboard --logdir /repo/training/runs --host 0.0.0.0 --port 6006 --reload_interval 15

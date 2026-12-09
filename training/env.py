@@ -30,12 +30,20 @@ import weather
 # ---------------------------------------------------------------------------
 # Tracks
 # ---------------------------------------------------------------------------
-# Kept OUT of training, used only to test generalization ("can it drive a track it
-# has never seen?"). Chosen to cover different shapes: the longest track (Spa),
-# a short and narrow one (Oschersleben), a wide twisty one (Budapest), a mid one (Zandvoort).
-TEST_MAPS = ("Spa", "Oschersleben", "Budapest", "Zandvoort")
-ALL_MAPS = tuple(E.get_available_maps())                       # 24 tracks (incl. "example")
-TRAIN_MAPS = tuple(m for m in ALL_MAPS if m not in TEST_MAPS)  # 20 tracks
+# Instructor's guidance: train on only 4 tracks, test on tracks never seen.
+# The 4 are chosen to be as DIFFERENT as possible (numbers: training/track_stats.py,
+# reasons: docs/part1_track_selection.md):
+#   Montreal       very narrow      1.44 m wide (next narrowest: 1.95 m)        clockwise
+#   Monza          long and fast    446 m, 95 m straight, then tight chicanes    clockwise
+#   YasMarina      very twisty      16 tight corners, the most of all tracks     anticlockwise
+#   MoscowRaceway  short + tight    323 m, 12 tight corners, 513 deg/100 m       anticlockwise
+ALL_MAPS = tuple(E.get_available_maps())                         # 24 tracks (incl. "example")
+TRAIN_MAPS = ("Montreal", "Monza", "YasMarina", "MoscowRaceway")
+UNSEEN_MAPS = tuple(m for m in ALL_MAPS if m not in TRAIN_MAPS)  # 20 tracks never trained on
+# Evaluated DURING training (same 4 every time, so the curves are comparable):
+# the widest track, the oval, the longest track, and a short twisty one.
+EVAL_MAPS = ("BrandsHatch", "IMS", "Spa", "Oschersleben")
+assert set(TRAIN_MAPS) <= set(ALL_MAPS) and set(EVAL_MAPS) <= set(UNSEEN_MAPS)
 
 # ---------------------------------------------------------------------------
 # Reward: all weights in one place so we can tune them
@@ -68,6 +76,23 @@ def _track_length_m(csv_path: str) -> float:
     return float(np.sum(np.hypot(*np.diff(wpts, axis=0).T)))
 
 
+def centerline_csv(name: str) -> str:
+    """Path of a track's centerline CSV (same files the simulator loads)."""
+    if name == "example":
+        return os.path.join(E._EXAMPLES_DIR, "example_centerline.csv")
+    return os.path.join(sim_path.MAPS_DIR, name, f"{name}_centerline.csv")
+
+
+_LENGTH_CACHE: dict[str, float] = {}
+
+
+def track_length(name: str) -> float:
+    """Lap length of a track in metres (without loading the track in the simulator)."""
+    if name not in _LENGTH_CACHE:
+        _LENGTH_CACHE[name] = _track_length_m(centerline_csv(name))
+    return _LENGTH_CACHE[name]
+
+
 class RacingEnv(gym.Env):
     """One car, alone on a random track, under changing weather."""
 
@@ -75,8 +100,8 @@ class RacingEnv(gym.Env):
     _instances_in_process = 0   # guard: the simulator is a per-process singleton
 
     def __init__(self, maps=TRAIN_MAPS, weather_config: weather.WeatherConfig | None = None,
-                 episodes_per_map: int = 5, max_steps: int = MAX_EPISODE_STEPS,
-                 reward_weights: dict | None = None):
+                 steps_per_map: int = 50_000, max_steps: int = MAX_EPISODE_STEPS,
+                 reward_weights: dict | None = None, first_map: str | None = None):
         super().__init__()
         if RacingEnv._instances_in_process > 0:
             raise RuntimeError("Only one RacingEnv per process (env_simulation is a global "
@@ -89,7 +114,10 @@ class RacingEnv(gym.Env):
         weather.install(weather_config)
 
         self.maps = tuple(maps)
-        self.episodes_per_map = max(1, int(episodes_per_map))
+        self.steps_per_map = max(1, int(steps_per_map))
+        # Track of the very first episode (train.py gives each worker a different
+        # one, so every training track is covered from the start).
+        self.first_map = first_map
         self.max_steps = int(max_steps)
         self.w = dict(REWARD_WEIGHTS, **(reward_weights or {}))
 
@@ -101,7 +129,7 @@ class RacingEnv(gym.Env):
         self.builder = F.ObservationBuilder()
         self._track_len: dict[str, float] = {}
         self.map_name: str | None = None
-        self._episodes_on_map = 0
+        self._steps_on_map = 0
 
     # ------------------------------------------------------------------
     def set_weather(self, config: weather.WeatherConfig) -> None:
@@ -113,22 +141,31 @@ class RacingEnv(gym.Env):
         return {"pid": os.getpid(), "patched": weather.is_installed(), **weather.current()}
 
     def _choose_map(self, forced: str | None, reseeded: bool) -> None:
-        # Loading a track takes ~0.6 s, while an early (crashing) episode lasts a
-        # fraction of that. Staying a few episodes on the same track keeps the CPU
-        # busy driving instead of loading maps.
+        # Loading a track takes ~0.5 s, and SubprocVecEnv steps all workers in
+        # lockstep: while ONE worker loads a track, all the others wait. So each
+        # worker stays on its track for `steps_per_map` steps (switching only at the
+        # start of an episode). Track variety comes from the workers instead: with
+        # 8 workers, every PPO update mixes experience from up to 8 tracks.
         if forced is not None:
             name = forced
-        elif reseeded or self.map_name is None or self._episodes_on_map >= self.episodes_per_map:
+        elif self.map_name is None and self.first_map is not None:
+            name = self.first_map
+        elif reseeded or self.map_name is None:
+            # A seed must fully decide the episode: draw from ALL tracks, whatever
+            # track happens to be loaded right now.
             name = str(self.np_random.choice(self.maps))
+        elif self._steps_on_map >= self.steps_per_map:
+            # Scheduled switch: move to a DIFFERENT track.
+            others = [m for m in self.maps if m != self.map_name] or list(self.maps)
+            name = str(self.np_random.choice(others))
         else:
             name = self.map_name
         if name != self.map_name:
             E.set_map(name, num_cars=1)
             self.map_name = name
-            self._episodes_on_map = 0
+            self._steps_on_map = 0
             if name not in self._track_len:
                 self._track_len[name] = _track_length_m(E._WPT_PATH)
-        self._episodes_on_map += 1
 
     # ------------------------------------------------------------------
     def reset(self, *, seed: int | None = None, options: dict | None = None):
@@ -163,6 +200,7 @@ class RacingEnv(gym.Env):
         E.simulation_step()
         obs, info = E.get_obs(0), E.get_step_info()
         self.steps += 1
+        self._steps_on_map += 1
 
         # ---- what happened this step ----
         metres = float(info["progress_delta"][0]) * self._track_len[self.map_name]

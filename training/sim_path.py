@@ -22,3 +22,16 @@ MAPS_DIR = os.path.join(SIM_DIR, "maps")
 for _p in (SIM_DIR, GYM_DIR):
     if _p not in sys.path:
         sys.path.insert(0, _p)
+
+# Side effect of having simulation/ on sys.path: its folder "simulation/gym/" (which
+# only holds f110_gym) becomes importable as an empty namespace package named "gym".
+# stable-baselines3 does `try: import gym` when saving a model, finds that empty
+# folder, then crashes on gym.__version__. The real OpenAI gym is not installed and
+# the simulator never imports it, so declare it absent: `import gym` then raises a
+# clean ImportError, which SB3 handles.
+if "gym" not in sys.modules:
+    import importlib.util as _ilu
+    _spec = _ilu.find_spec("gym")
+    if _spec is not None and _spec.origin is None and all(
+            os.path.abspath(p).startswith(SIM_DIR) for p in (_spec.submodule_search_locations or [])):
+        sys.modules["gym"] = None
