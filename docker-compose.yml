@@ -1,0 +1,37 @@
+# Our compose file (repo root). The school's own file stays in simulation/.
+#
+#   docker compose build sim-base          # school image (crashlearn-sim:base)
+#   docker compose build train             # our training image on top of it
+#   docker compose run --rm train python -m pytest training/tests -q
+#   docker compose run --rm train python training/train.py
+#   docker compose up -d tensorboard       # http://localhost:6006
+#
+# The whole repo is mounted at /repo, so code edits are live without rebuilding.
+
+services:
+
+  # The school image, built from the untouched simulation/Dockerfile.
+  sim-base:
+    build:
+      context: ./simulation
+      target: base
+    image: crashlearn-sim:base
+    command: ["true"]
+
+  train:
+    build:
+      context: ./training
+      dockerfile: Dockerfile.train
+    image: crashlearn-train:latest
+    volumes:
+      - .:/repo
+    working_dir: /repo
+    command: python -m pytest training/tests -q
+
+  tensorboard:
+    image: crashlearn-train:latest
+    volumes:
+      - .:/repo
+    ports:
+      - "6006:6006"
+    command: tensorboard --logdir /repo/training/runs --host 0.0.0.0 --port 6006

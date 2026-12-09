@@ -1,0 +1,10 @@
+# Versions pinned by the school Dockerfile (simulation/Dockerfile).
+# pip must NEVER change these while installing our training libraries:
+# the tournament loads models with exactly this torch / onnx / onnxruntime.
+numpy==2.4.6
+numba==0.65.1
+scipy==1.17.1
+torch==2.13.0+cpu
+onnx==1.22.0
+onnxscript==0.7.1
+onnxruntime==1.29.0

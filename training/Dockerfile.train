@@ -1,0 +1,26 @@
+# Training image = the school image + our training libraries.
+#
+# The school Dockerfile (simulation/Dockerfile) is never edited. We build on top of
+# its image, crashlearn-sim:base, so the pinned torch / onnx / onnxruntime stay
+# exactly the ones the tournament uses.
+#
+# Build the school image first:   docker compose build sim-base
+# Then this one:                   docker compose build train
+FROM crashlearn-sim:base
+
+COPY requirements-train.txt constraints.txt /tmp/
+# --index-url: torch "+cpu" builds live on PyTorch's own index.
+# -c constraints.txt: pip fails instead of silently changing a school-pinned version.
+RUN pip install --no-cache-dir \
+        --extra-index-url https://download.pytorch.org/whl/cpu \
+        -r /tmp/requirements-train.txt -c /tmp/constraints.txt \
+ && python -c "from importlib.metadata import version as v; \
+want = {'torch': '2.13.0+cpu', 'onnx': '1.22.0', 'onnxruntime': '1.29.0', 'numpy': '2.4.6'}; \
+got = {k: v(k) for k in want}; \
+assert got == want, got; \
+print('school pins intact:', got)"
+
+# The whole repo is mounted at /repo (see docker-compose.yml at the repo root).
+WORKDIR /repo
+ENV PYTHONPATH=/repo/training:/repo/simulation:/repo/simulation/gym
+ENV MPLBACKEND=Agg

@@ -1,0 +1,6 @@
+# Keep Linux line endings in the repo and in files Docker reads (team uses Ubuntu + Windows).
+* text=auto eol=lf
+*.onnx binary
+*.data binary
+*.png binary
+*.pdf binary

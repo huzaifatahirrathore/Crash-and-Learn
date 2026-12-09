@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Training outputs (big, personal)
+training/runs/
+*.zip
+*.npz
+*.mp4
+
+# Personal tools and reference files (not part of the team repo)
+.vscode/
+Project/
+Bootstrap - Crash&Learn/
+simulation/recordings/
+
+# ---------------------------------------------------------------------------
+# Claude / skill files: personal only, never committed.
+# Outputs of the grilling, spec, ticket and domain-modeling sessions, and
+# Claude's settings and instructions, wherever they appear in the repo.
+# ---------------------------------------------------------------------------
+# Claude settings and instructions
+.claude/
+**/CLAUDE.md
+**/CLAUDE.local.md
+**/AGENTS.md
+# Skill configuration (issue tracker, triage labels, domain docs setup)
+docs/agents/
+**/issue-tracker.md
+**/triage-labels.md
+# Specs, tickets and wayfinding maps (.scratch/<feature>/spec.md, issues/NN-*.md, map.md)
+.scratch/
+# Domain-modeling outputs (glossary and architecture decision records)
+**/GLOSSARY.md
+docs/adr/

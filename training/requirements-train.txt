@@ -1,0 +1,7 @@
+# Training-only libraries (NOT allowed in agent.py).
+# Exact versions so every team member trains with the same stack.
+gymnasium==1.4.0
+stable-baselines3==2.9.2
+cloudpickle==3.1.3
+tensorboard==2.22.0
+pytest==9.2.0
