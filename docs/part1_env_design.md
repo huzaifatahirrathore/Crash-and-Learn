@@ -7,7 +7,8 @@ reasons behind each choice.
 Related documents:
 
 - `part1_setup_and_weather.md`: training setup and weather model.
-- The training algorithm and its justification will be documented with `train.py`.
+- `part1_training.md`: the training algorithm (PPO) and its justification, results, lessons, and the export to
+  `submission/driver1/`.
 
 Code: `training/env.py` (environment), `training/features.py` (observation preprocessing, shared with
 `agent.py`), `training/test_env.py` (tests).
