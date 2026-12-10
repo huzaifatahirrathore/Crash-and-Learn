@@ -8,6 +8,7 @@ race result: every choice must be explainable.
 - The user is a beginner. Do **one step at a time**, explain each file and choice in simple words, show
   results, and wait for an OK before the next step.
 - Reports go in `docs/`. Write them for the graders.
+- Never run git commit, git tag or git push. Only suggest commit messages; the user commits.
 
 ## Layout
 ```
