@@ -9,6 +9,10 @@ Examples (from the repo root):
     docker compose run --rm train python training/train.py --maps example BrandsHatch \
         --weather dry --timesteps 1200000 --eval-every 0 --run-name partA
 
+    # driver1 v2: 10M steps, weather curriculum, model chosen on 12 races (4 tracks x 3 weathers)
+    docker compose run --rm train python training/train.py --timesteps 10000000 \
+        --weather curriculum --run-name v2
+
     # Continue a run from a checkpoint
     docker compose run --rm train python training/train.py --resume training/runs/<run>/checkpoints/ppo_1000000_steps.zip
 
@@ -18,6 +22,7 @@ Outputs, in training/runs/<run-name>_<date>/ (git-ignored):
     checkpoints/        model snapshots every --checkpoint-every steps
     final_model.zip     model at the end
     best_model.zip      model with the best score on the never-seen evaluation tracks
+                        (4 tracks x 3 weathers = 12 races per evaluation)
 """
 
 from __future__ import annotations
@@ -32,7 +37,7 @@ from collections import Counter
 import sim_path  # noqa: F401
 import env as R
 import evaluate
-import weather
+import features as F
 
 import torch
 from stable_baselines3 import PPO
@@ -41,12 +46,17 @@ from stable_baselines3.common.vec_env import SubprocVecEnv, VecMonitor, VecNorma
 
 RUNS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "runs")
 
-WEATHER_PRESETS = {
-    "dry": weather.WeatherConfig.dry(),                                   # curriculum stage 0
-    "light": weather.WeatherConfig(start_dry=True, friction_range=(0.85, 1.0),
-                                   noise_range=(0.001, 0.02)),            # stage 1
-    "full": weather.WeatherConfig(),                                      # stage 2: tournament ranges
-}
+WEATHER_PRESETS = evaluate.WEATHER_PRESETS   # dry / light / full (one definition, in evaluate.py)
+
+# Weather curriculum (--weather curriculum): (from this many steps, preset).
+# First learn to drive at all on a dry track, then cope with a little rain, then spend
+# most of the training (7M of 10M steps) in the real tournament conditions.
+CURRICULUM = ((0, "dry"), (1_000_000, "light"), (3_000_000, "full"))
+
+# Model selection: every evaluation drives each eval track once per weather below.
+# 4 tracks x 3 = 12 races (v1 used 4 races, and its "best" model was a lucky pick).
+# Each weather has its own fixed seed, so every evaluation faces the same 12 races.
+EVAL_WEATHERS = (("dry", 1000), ("light", 1100), ("full", 1200))
 
 # ---------------------------------------------------------------------------
 # PPO settings (explained in docs; kept here in one place)
@@ -100,6 +110,10 @@ class EpisodeStatsCallback(BaseCallback):
                 log(f"end_reason/{reason}", float(info["end_reason"] == reason))
             for term, value in info["reward_terms"].items():
                 log(f"reward_terms/{term}", value)
+            # v2: is the reverse used only when stuck? does it drive the wrong way?
+            log("behaviour/reverse_share", info["reverse_share"])            # share of steps reversing
+            log("behaviour/reverse_free_share", info["reverse_free_share"])  # ... with a free road ahead
+            log("behaviour/wrong_way_events", info["wrong_way_events"])      # per episode
             self.maps_seen[info["map"]] += 1
         return True
 
@@ -127,24 +141,55 @@ class TorchThreadsCallback(BaseCallback):
         return True
 
 
-class EvalOnUnseenCallback(BaseCallback):
-    """Every `eval_every` steps: one race on each never-seen evaluation track.
+class CurriculumCallback(BaseCallback):
+    """Switch the weather preset of every worker at the CURRICULUM step counts.
 
-    Same tracks + same seed every time -> same weather every time, so the curves
-    eval/* measure the POLICY getting better (or worse), not luck.
-    Keeps best_model.zip = the model that completed the largest share of the races
-    on these unseen tracks (ties broken by average speed).
+    The new weather applies from each worker's next race (reset). On --resume, the
+    stage matching the current step count is applied at the start.
     """
 
-    def __init__(self, maps, weather_cfg, eval_every: int, run_dir: str, seed: int = 1000):
+    def __init__(self, schedule=CURRICULUM):
         super().__init__()
-        self.maps, self.weather_cfg = list(maps), weather_cfg
-        self.eval_every, self.run_dir, self.seed = eval_every, run_dir, seed
+        self.schedule, self.stage = schedule, None
+
+    def _stage_for(self, steps: int) -> int:
+        return max(i for i, (start, _) in enumerate(self.schedule) if steps >= start)
+
+    def _apply(self) -> None:
+        stage = self._stage_for(self.num_timesteps)
+        if stage != self.stage:
+            self.stage = stage
+            name = self.schedule[stage][1]
+            self.training_env.env_method("set_weather", WEATHER_PRESETS[name])
+            print(f"[curriculum @ {self.num_timesteps:,}] weather -> {name}", flush=True)
+
+    def _on_training_start(self) -> None:
+        self._apply()
+
+    def _on_step(self) -> bool:
+        self._apply()
+        self.logger.record("weather/curriculum_stage", self.stage)
+        return True
+
+
+class EvalOnUnseenCallback(BaseCallback):
+    """Every `eval_every` steps: one race per (never-seen track, weather) = 12 races.
+
+    Same tracks + same seeds every time -> same weather every time, so the curves
+    eval/* measure the POLICY getting better (or worse), not luck.
+    Keeps best_model.zip = the model that completed the largest share of the 12 races
+    (ties broken by average speed).
+    """
+
+    def __init__(self, maps, eval_every: int, run_dir: str, weathers=EVAL_WEATHERS):
+        super().__init__()
+        self.maps, self.weathers = list(maps), weathers
+        self.eval_every, self.run_dir = eval_every, run_dir
         self.last_eval, self.best = 0, (-1.0, -1.0)
         self.vec = None
 
     def _on_training_start(self) -> None:
-        self.vec = evaluate.make_eval_vec(self.maps, self.weather_cfg)
+        self.vec = evaluate.make_eval_vec(self.maps, WEATHER_PRESETS["full"])
         self.last_eval = self.num_timesteps
 
     def _on_step(self) -> bool:
@@ -155,10 +200,15 @@ class EvalOnUnseenCallback(BaseCallback):
 
     def _evaluate(self) -> None:
         t0 = time.time()
-        results = evaluate.run_races(self.model, self.vec, self.maps, self.seed)
-        for r in results:
-            self.logger.record(f"eval_track/{r['track']}_race_share", r["race_share"])
-            self.logger.record(f"eval_track/{r['track']}_avg_speed", r["avg_speed_mps"])
+        results = []
+        for name, seed in self.weathers:
+            self.vec.env_method("set_weather", WEATHER_PRESETS[name])   # applies at the next reset
+            batch = evaluate.run_races(self.model, self.vec, self.maps, seed)
+            self.logger.record(f"eval_weather/{name}_race_share", evaluate.summary(batch)["race_share"])
+            results += batch
+        for track in self.maps:
+            mine = [r for r in results if r["track"] == track]
+            self.logger.record(f"eval_track/{track}_race_share", evaluate.summary(mine)["race_share"])
         s = evaluate.summary(results)
         for k, v in s.items():
             self.logger.record(f"eval/{k}", v)
@@ -168,9 +218,11 @@ class EvalOnUnseenCallback(BaseCallback):
             self.best = score
             self.model.save(os.path.join(self.run_dir, "best_model.zip"))
             tag = "  -> new best_model.zip"
-        print(f"[eval @ {self.num_timesteps:,}] unseen tracks: finished {100 * s['finish_rate']:.0f}%, "
-              f"race completed {100 * s['race_share']:.0f}%, {s['avg_speed_mps']:.2f} m/s, "
-              f"walls/race {s['wall_hits']:.1f}  ({time.time() - t0:.0f}s){tag}", flush=True)
+        print(f"[eval @ {self.num_timesteps:,}] {len(results)} races on unseen tracks: "
+              f"finished {100 * s['finish_rate']:.0f}%, race completed {100 * s['race_share']:.0f}%, "
+              f"{s['avg_speed_mps']:.2f} m/s, walls/race {s['wall_hits']:.1f}, "
+              f"reverse {100 * s['reverse_share']:.1f}%, wrong-way events {s['wrong_way_events']:.2f}"
+              f"  ({time.time() - t0:.0f}s){tag}", flush=True)
 
     def _on_training_end(self) -> None:
         if self.vec is not None:
@@ -207,15 +259,17 @@ def make_vec_env(maps, weather_cfg, n_envs, seed, steps_per_map):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--maps", nargs="+", default=list(R.TRAIN_MAPS), help="training tracks")
-    p.add_argument("--weather", choices=WEATHER_PRESETS, default="full",
-                   help="random weather during training (default: full tournament ranges)")
+    p.add_argument("--weather", choices=list(WEATHER_PRESETS) + ["curriculum"], default="full",
+                   help="random weather during training (default: full tournament ranges; "
+                        "'curriculum' = dry -> light -> full, see CURRICULUM)")
     p.add_argument("--timesteps", type=int, default=2_000_000)
     p.add_argument("--n-envs", type=int, default=os.cpu_count(), help="parallel workers (default: 1 per CPU core)")
     p.add_argument("--checkpoint-every", type=int, default=250_000, help="env steps between checkpoints")
     p.add_argument("--steps-per-map", type=int, default=50_000,
                    help="env steps a worker drives on one track before switching (track loading is slow)")
     p.add_argument("--eval-maps", nargs="+", default=list(R.EVAL_MAPS), help="never-seen tracks for evaluation")
-    p.add_argument("--eval-every", type=int, default=100_000, help="env steps between evaluations (0 = off)")
+    p.add_argument("--eval-every", type=int, default=250_000,
+                   help="env steps between evaluations of 12 races (0 = off; v1 used 100k x 4 races)")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--run-name", default="ppo")
     p.add_argument("--resume", default=None, help="checkpoint .zip to continue from")
@@ -228,10 +282,15 @@ def main():
 
     run_dir = os.path.join(RUNS_DIR, f"{args.run_name}_{time.strftime('%Y%m%d-%H%M%S')}")
     os.makedirs(os.path.join(run_dir, "checkpoints"), exist_ok=True)
-    weather_cfg = WEATHER_PRESETS[args.weather]
+    curriculum = args.weather == "curriculum"
+    weather_cfg = WEATHER_PRESETS[CURRICULUM[0][1] if curriculum else args.weather]
 
     config = {"args": vars(args), "ppo": PPO_KWARGS, "policy": POLICY_KWARGS,
               "reward_weights": R.REWARD_WEIGHTS, "weather": vars(weather_cfg),
+              "curriculum": CURRICULUM if curriculum else None,
+              "eval_weathers": EVAL_WEATHERS,
+              "features": {"obs_size": F.OBS_SIZE, "speed_min_cmd": F.SPEED_MIN_CMD,
+                           "progress_scale": F.PROGRESS_SCALE},
               "max_episode_steps": R.MAX_EPISODE_STEPS}
     with open(os.path.join(run_dir, "config.json"), "w") as f:
         json.dump(config, f, indent=2, default=str)
@@ -251,9 +310,10 @@ def main():
     stats = EpisodeStatsCallback()
     threads = TorchThreadsCallback()
     callbacks = [stats, threads]
+    if curriculum:
+        callbacks.append(CurriculumCallback())
     if args.eval_every > 0:
-        callbacks.append(EvalOnUnseenCallback(args.eval_maps, WEATHER_PRESETS["full"],
-                                              args.eval_every, run_dir))
+        callbacks.append(EvalOnUnseenCallback(args.eval_maps, args.eval_every, run_dir))
     checkpoints = CheckpointCallback(
         save_freq=max(args.checkpoint_every // args.n_envs, 1),   # counted in vec steps
         save_path=os.path.join(run_dir, "checkpoints"), name_prefix="ppo",

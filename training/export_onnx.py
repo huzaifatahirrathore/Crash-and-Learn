@@ -7,7 +7,8 @@ A PPO policy holds three things: the actor (obs -> mean action), a learned
 (value function, used only for learning). At race time we want the car's best
 guess, with no dice rolls, so we export ONLY:
 
-    obs (1 x 123 float32)  ->  actor MLP  ->  mean action  ->  clip to [-1, 1]  ->  action (1 x 2 float32)
+    obs (1 x OBS_SIZE float32)  ->  actor MLP  ->  mean action  ->  clip to [-1, 1]  ->  action (1 x 2 float32)
+    (OBS_SIZE from features.py: 123 for driver1 v1, 126 for v2)
 
 This is exactly what SB3's `model.predict(obs, deterministic=True)` does, so we
 check the ONNX file against SB3 itself, not just against our own wrapper.
@@ -19,7 +20,7 @@ feeds the raw output of features.py straight into the model.
 Checks done after export (the script stops with an error if one fails)
   1. onnx.checker passes (the file is a valid ONNX graph);
   2. every opset is <= 17, and every operator is a standard ONNX one (domain "");
-  3. one float32 input [batch, 123], one float32 output [batch, 2];
+  3. one float32 input [batch, OBS_SIZE], one float32 output [batch, 2];
   4. onnxruntime == PyTorch wrapper == SB3 predict(deterministic) on many random
      inputs, and the largest difference is printed.
 
@@ -58,7 +59,7 @@ class DeterministicActor(nn.Module):
 
     def __init__(self, policy):
         super().__init__()
-        self.features_extractor = policy.pi_features_extractor  # Flatten (123 -> 123)
+        self.features_extractor = policy.pi_features_extractor  # Flatten (no-op on a flat vector)
         self.policy_net = policy.mlp_extractor.policy_net         # 256-tanh-256-tanh
         self.action_net = policy.action_net                       # Linear 256 -> 2 (the mean)
 
@@ -119,7 +120,7 @@ def check_outputs(path: Path, actor: nn.Module, model: PPO) -> None:
 
     session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
     onnx_batch = session.run([OUTPUT_NAME], {INPUT_NAME: obs})[0]
-    # agent.py will call the model one observation at a time, shape (1, 123): test that too.
+    # agent.py will call the model one observation at a time, shape (1, OBS_SIZE): test that too.
     onnx_single = np.concatenate(
         [session.run([OUTPUT_NAME], {INPUT_NAME: obs[i : i + 1]})[0] for i in range(1000)]
     )

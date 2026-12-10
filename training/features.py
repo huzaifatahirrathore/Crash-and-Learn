@@ -6,13 +6,17 @@ rejects any other import in agent.py (even `import features` or `import collecti
 so the code below is copied verbatim into agent.py. Training (env.py) and racing
 (agent.py) therefore preprocess identically: same numbers in, same decisions out.
 
-Per step, one FRAME of 41 numbers:
+Per step, one FRAME of 42 numbers:
     [ 0..35]  LiDAR, 100 rays -> 36 sectors (min-pooled), 0 = touching, 1 = 15 m or more
     [36]      speed      / 10            -> -0.2 .. 1
     [37]      steering   / 0.4189        -> -1 .. 1
     [38]      friction   (0.7..1.0)      -> 0 .. 1
-    [39..40]  previous action (policy output, already in -1 .. 1)
-The network input is the last 3 frames, oldest first: 3 x 41 = 123 numbers.
+    [39]      progress along the track this step x 300 -> + right way, - wrong way (v2)
+    [40..41]  previous action (policy output, already in -1 .. 1)
+The network input is the last 3 frames, oldest first: 3 x 42 = 126 numbers.
+
+Version 2 (driver1 v2) added [39] and allowed a small reverse (speed -2 .. 10 m/s).
+driver1 v1 used 41-number frames and speed 1 .. 10 m/s (git tag driver1-v1).
 """
 
 import numpy as np
@@ -28,14 +32,19 @@ SPEED_SCALE = 10.0           # m/s, top of the action range
 SPEED_OBS_MIN, SPEED_OBS_MAX = -2.0, 10.0
 STEER_MAX = 0.4189           # rad, physical steering limit
 FRICTION_MIN, FRICTION_MAX = 0.7, 1.0
+# progress_delta is the fraction of a lap driven this step (negative = backwards along the
+# track). A FIXED scale, not the track length, so the input never tells the network which
+# track it is on. 10 m/s = 0.5 m/step: x300 gives 0.92 on the shortest track (164 m) and
+# 0.27 on the longest (554 m). Driving the wrong way at speed gives the same values, negative.
+PROGRESS_SCALE = 300.0
 
 ACTION_DIM = 2               # (speed command, steering command), both in [-1, 1]
-SPEED_MIN_CMD = 1.0          # m/s, slowest the policy may ask for (never reverse, never stop)
+SPEED_MIN_CMD = -2.0         # m/s, small reverse to back away from a wall (simulator limit: -2)
 SPEED_MAX_CMD = 10.0         # m/s
 
 STACK_SIZE = 3               # frames remembered (current + 2 previous)
-FRAME_SIZE = LIDAR_RAYS_OUT + 3 + ACTION_DIM          # 41
-OBS_SIZE = FRAME_SIZE * STACK_SIZE                    # 123
+FRAME_SIZE = LIDAR_RAYS_OUT + 4 + ACTION_DIM          # 42
+OBS_SIZE = FRAME_SIZE * STACK_SIZE                    # 126
 
 # Sector boundaries for min-pooling 100 rays into 36 sectors (2 or 3 rays each).
 # Rays are symmetric around straight ahead (between rays 49 and 50): ray i mirrors ray 99-i.
@@ -61,8 +70,22 @@ def lidar_features(scan) -> np.ndarray:
     return (pooled / LIDAR_MAX_M).astype(np.float32)
 
 
+def progress_feature(obs: dict, info: dict) -> float:
+    """OUR car's progress this step, scaled to about [-1, 1]: + right way, - wrong way.
+
+    info["progress_delta"] holds every car of the race ({car id: delta}). In the
+    tournament our car is not always car 0, so we look up obs["agent_id"].
+    """
+    deltas = info.get("progress_delta") if info else None
+    if not isinstance(deltas, dict):
+        return 0.0
+    delta = deltas.get(int(obs.get("agent_id", 0)), 0.0)
+    delta = float(np.nan_to_num(float(delta), nan=0.0, posinf=0.0, neginf=0.0))
+    return float(np.clip(delta * PROGRESS_SCALE, -1.0, 1.0))
+
+
 def build_frame(obs: dict, info: dict, prev_action) -> np.ndarray:
-    """One time step -> 41 float32 numbers, all roughly in [-1, 1]."""
+    """One time step -> 42 float32 numbers, all roughly in [-1, 1]."""
     lidar = lidar_features(obs["lidar"])
 
     speed = float(np.clip(obs["velocity"], SPEED_OBS_MIN, SPEED_OBS_MAX)) / SPEED_SCALE
@@ -79,7 +102,8 @@ def build_frame(obs: dict, info: dict, prev_action) -> np.ndarray:
     frame[LIDAR_RAYS_OUT + 0] = speed
     frame[LIDAR_RAYS_OUT + 1] = steer
     frame[LIDAR_RAYS_OUT + 2] = friction
-    frame[LIDAR_RAYS_OUT + 3:] = prev
+    frame[LIDAR_RAYS_OUT + 3] = progress_feature(obs, info)
+    frame[LIDAR_RAYS_OUT + 4:] = prev
     return frame
 
 
@@ -145,8 +169,9 @@ class ObservationBuilder:
 def action_to_controls(action) -> tuple:
     """[a_speed, a_steer] in [-1, 1] -> (target_speed m/s, steering rad).
 
-    speed:    -1 -> 1 m/s, +1 -> 10 m/s. Never reverse, never a full stop: stopping
-              triggers the 10 s stagnation DNF, and reversing never helps a lap.
+    speed:    -1 -> -2 m/s (reverse), -2/3 -> 0 m/s, +1 -> 10 m/s. The small reverse lets
+              the car back away from a wall it is stuck against (v1 could only push
+              forward into it until the 10 s stagnation DNF).
     steering: -1 -> -0.4189 rad (right), +1 -> +0.4189 rad (left).
     """
     a = np.clip(np.asarray(action, dtype=np.float32).reshape(ACTION_DIM), -1.0, 1.0)

@@ -84,12 +84,29 @@ def check_frame_stack():
 
 
 def check_action_mapping():
-    rows = [F.action_to_controls(a) for a in ([-1, -1], [0, 0], [1, 1], [9, -9])]
-    assert rows[0] == (1.0, -F.STEER_MAX) and rows[2] == (10.0, F.STEER_MAX)
-    assert rows[1] == (5.5, 0.0) and rows[3] == (10.0, -F.STEER_MAX)   # out-of-range clipped
+    rows = [F.action_to_controls(a) for a in ([-1, -1], [0, 0], [1, 1], [9, -9], [-2 / 3, 0])]
+    assert rows[0] == (-2.0, -F.STEER_MAX) and rows[2] == (10.0, F.STEER_MAX)
+    assert rows[1] == (4.0, 0.0) and rows[3] == (10.0, -F.STEER_MAX)   # out-of-range clipped
+    assert abs(rows[4][0]) < 1e-6                                      # -2/3 -> standing still
     assert all(type(x) is float for r in rows for x in r)              # pure Python floats
-    print("6) action_to_controls: [-1,-1]->(1 m/s, full right)  [0,0]->(5.5 m/s, straight)  "
-          "[1,1]->(10 m/s, full left), clipped, pure floats: OK")
+    print("6) action_to_controls: [-1,-1]->(-2 m/s reverse, full right)  [-2/3,0]->(0 m/s)  "
+          "[0,0]->(4 m/s, straight)  [1,1]->(10 m/s, full left), clipped, pure floats: OK")
+
+
+def check_progress_input():
+    i = F.LIDAR_RAYS_OUT + 3                      # position of the progress number in a frame
+    obs = {"agent_id": 2, "lidar": np.full(100, 5.0, np.float32), "velocity": 8.0, "steering": 0.0}
+    deltas = {0: 0.002, 1: -0.002, 2: 0.001, 3: 0.0}
+    f = F.build_frame(obs, {"progress_delta": deltas}, [0, 0])
+    assert np.isclose(f[i], 0.001 * F.PROGRESS_SCALE), "must read OUR car (agent_id 2), not car 0"
+    deltas[2] = -0.0015                           # driving the wrong way
+    assert np.isclose(F.build_frame(obs, {"progress_delta": deltas}, [0, 0])[i], -0.0015 * F.PROGRESS_SCALE)
+    deltas[2] = 0.5                               # absurd value -> clipped
+    assert F.build_frame(obs, {"progress_delta": deltas}, [0, 0])[i] == 1.0
+    assert F.build_frame(obs, {}, [0, 0])[i] == 0.0                       # missing -> 0
+    assert F.build_frame(obs, {"progress_delta": {2: float("nan")}}, [0, 0])[i] == 0.0
+    print(f"6b) progress input: reads car obs['agent_id'] (2 here, not 0), x{F.PROGRESS_SCALE:g}, "
+          f"sign kept (wrong way < 0), clipped, missing/NaN -> 0: OK")
 
 
 def check_real_sim():
@@ -126,7 +143,7 @@ def check_real_sim():
     print(f"   steering command +0.5 -> yaw {math.degrees(yaw0):.1f}° -> {math.degrees(yaw1):.1f}° "
           f"(turned left, so + = left): OK")
     print(f"   last frame: speed={v[-fr + 36]:.2f} steer={v[-fr + 37]:.2f} "
-          f"friction={v[-fr + 38]:.2f} prev_action={v[-2:].round(2).tolist()}")
+          f"friction={v[-fr + 38]:.2f} progress={v[-fr + 39]:+.2f} prev_action={v[-2:].round(2).tolist()}")
 
     # The first steps above included numba's one-time JIT compile: time warm steps instead.
     E.reset(num_cars=1)
@@ -150,5 +167,6 @@ if __name__ == "__main__":
     check_extremes()
     check_frame_stack()
     check_action_mapping()
+    check_progress_input()
     check_real_sim()
     print("\nAll feature checks passed.")

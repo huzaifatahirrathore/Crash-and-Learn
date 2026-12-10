@@ -5,8 +5,8 @@ The AI (policy) and this environment talk in a loop, 20 times per simulated seco
     obs, reward, ... = env.step(action)       # "here is what I do" -> "here is what happened"
 
 This file decides:
-  * WHAT the AI sees      -> features.py (123 numbers, shared with agent.py)
-  * WHAT the AI can do    -> 2 numbers in [-1, 1]: speed and steering (features.action_to_controls)
+  * WHAT the AI sees      -> features.py (126 numbers, shared with agent.py)
+  * WHAT the AI can do    -> 2 numbers in [-1, 1]: speed (-2..10 m/s) and steering (features.action_to_controls)
   * WHAT counts as good   -> the reward (REWARD_WEIGHTS)
   * WHEN a race stops     -> terminated (crash / DNF / finished) or truncated (time limit)
 
@@ -57,6 +57,20 @@ REWARD_WEIGHTS = {
 }
 
 MAX_EPISODE_STEPS = 4000      # 200 s of race time (20 steps per second)
+
+# ---------------------------------------------------------------------------
+# Behaviour measurements (v2): logged only, they do NOT change the reward
+# ---------------------------------------------------------------------------
+# "Reversing when free": a reverse command while the nearest obstacle straight ahead
+# (rays 45..54, about +-18 deg) is farther than FRONT_FREE_M. Reversing with a free road
+# ahead is never useful, so this share should stay close to 0.
+FRONT_RAYS = slice(45, 55)
+FRONT_FREE_M = 1.0
+# "Wrong-way event": at least WRONG_WAY_MIN_STEPS steps in a row (1 s) where the car moves
+# FORWARD (velocity > 0.5 m/s) but its progress along the track goes DOWN. Backing away
+# from a wall (velocity < 0) is not counted: that is the reverse doing its job.
+WRONG_WAY_MIN_STEPS = 20
+WRONG_WAY_MIN_SPEED = 0.5
 
 
 def _track_length_m(csv_path: str) -> float:
@@ -121,7 +135,7 @@ class RacingEnv(gym.Env):
         self.max_steps = int(max_steps)
         self.w = dict(REWARD_WEIGHTS, **(reward_weights or {}))
 
-        # What the AI sees: 123 numbers, roughly in [-1, 1].
+        # What the AI sees: 126 numbers, roughly in [-1, 1].
         self.observation_space = gym.spaces.Box(-1.0, 1.0, shape=(F.OBS_SIZE,), dtype=np.float32)
         # What the AI does: [speed, steering], each in [-1, 1].
         self.action_space = gym.spaces.Box(-1.0, 1.0, shape=(F.ACTION_DIM,), dtype=np.float32)
@@ -182,6 +196,12 @@ class RacingEnv(gym.Env):
         E.reset(num_cars=1, seed=seed)     # patched reset: also draws the new weather
         obs, info = E.get_obs(0), E.get_step_info()
 
+        self._front_m = float(np.min(obs["lidar"][FRONT_RAYS]))
+        self.reverse_steps = 0          # steps with a reverse command
+        self.reverse_free_steps = 0     # ... of which with a free road ahead
+        self.wrong_way_steps = 0
+        self.wrong_way_events = 0
+        self._wrong_way_run = 0
         self.steps = 0
         self.laps = 0
         self.wall_hits = 0
@@ -220,6 +240,18 @@ class RacingEnv(gym.Env):
         reward = sum(terms.values())
         for k, v in terms.items():          # per-episode breakdown, for debugging/TensorBoard
             self.reward_terms[k] += v
+
+        # ---- behaviour measurements (not part of the reward) ----
+        if target_speed < 0.0:
+            self.reverse_steps += 1
+            self.reverse_free_steps += int(self._front_m > FRONT_FREE_M)   # what the car saw when deciding
+        self._front_m = float(np.min(obs["lidar"][FRONT_RAYS]))
+        if status == 1 and metres < 0.0 and float(obs["velocity"]) > WRONG_WAY_MIN_SPEED:
+            self.wrong_way_steps += 1
+            self._wrong_way_run += 1
+            self.wrong_way_events += int(self._wrong_way_run == WRONG_WAY_MIN_STEPS)
+        else:
+            self._wrong_way_run = 0
 
         # ---- bookkeeping ----
         self.distance_m += metres
@@ -262,6 +294,10 @@ class RacingEnv(gym.Env):
             "steps": self.steps,
             "episode_reward": self.total_reward,
             "reward_terms": dict(self.reward_terms),
+            "reverse_share": self.reverse_steps / max(self.steps, 1),
+            "reverse_free_share": self.reverse_free_steps / max(self.steps, 1),
+            "wrong_way_steps": self.wrong_way_steps,
+            "wrong_way_events": self.wrong_way_events,
         }
 
     def close(self):

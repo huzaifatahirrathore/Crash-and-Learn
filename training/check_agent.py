@@ -4,14 +4,17 @@ Checks (all must pass):
   1. agent.py imports only os / numpy / onnxruntime (top-level and nested imports).
   2. The block between the BEGIN/END markers of agent.py is byte-for-byte the code of
      training/features.py (everything after its `import numpy as np`).
-  3. Real simulator, full random weather, 3 races in a row with ONE Agent instance
+  3. Real simulator, full random weather, 3 races in a row with the SAME Agent instances
      (loaded by the school's agent_loader, like the tournament, dry-run call included),
-     driven exactly like sim_recorder.py does it. At every step the same obs/info go to
+     driven exactly like sim_recorder.py does it. The last race has 2 cars, each driven by
+     its own Agent, so reading "our" car via obs["agent_id"] is tested too. At every step the same obs/info go to
      features.ObservationBuilder + model.onnx + features.action_to_controls (the reference)
      and to agent.predict(). The 123 network inputs and the (speed, steering) outputs
      must be IDENTICAL (==, not "close"), and both outputs must be plain Python floats.
   4. Synthetic stress sequence: random LiDAR with NaN/inf, out-of-range speeds and steering,
-     random/missing friction, a step_count that jumps back (new race): still identical.
+     random/missing friction, random car id and progress_delta for 4 cars (some NaN or
+     missing), a step_count that jumps back (new race): still identical.
+     Plus: the progress input really is OUR car's progress_delta x PROGRESS_SCALE.
 
 Usage (train container, repo root):
     python training/check_agent.py                         # submission/driver1
@@ -36,7 +39,7 @@ import weather  # noqa: E402
 ALLOWED = {"os", "numpy", "onnxruntime"}
 BEGIN = "# ======================= BEGIN features.py (verbatim) ======================="
 END = "# ======================== END features.py (verbatim) ========================"
-RACES = (("Spa", 11), ("Montreal", 12), ("Spa", 13))   # (track, seed); Spa twice = same map reset
+RACES = (("Spa", 11, 1), ("Montreal", 12, 1), ("Spa", 13, 2))  # (track, seed, cars); Spa twice = same map reset
 MAX_STEPS_PER_RACE = 3000
 LAPS = 3
 
@@ -97,34 +100,51 @@ def check_simulator(sub: Path) -> None:
     from agent_loader import validate_and_load_agent
 
     weather.install(weather.WeatherConfig())          # full tournament weather ranges
-    _, agent = validate_and_load_agent(sub, team_name="check", unique_id=0)  # includes dry-run call
-    ref = Reference(sub / "model.onnx")
+    max_cars = max(c for _, _, c in RACES)
+    # One Agent per car slot, kept across races (dry-run call included, like the tournament).
+    agents = [validate_and_load_agent(sub, team_name=f"check{i}", unique_id=i)[1] for i in range(max_cars)]
+    refs = [Reference(sub / "model.onnx") for _ in range(max_cars)]
 
     total = 0
-    for race, (track, seed) in enumerate(RACES, 1):
-        E.set_map(track)
+    for race, (track, seed, n) in enumerate(RACES, 1):
+        E.set_map(track, num_cars=n)
         weather.seed(seed)
-        E.reset(num_cars=1, seed=seed)
-        frictions, prev_obs, prev_info, first = [], None, None, True
-        status, laps, step_i = 1, 0, 0
+        E.reset(num_cars=n, seed=seed)
+        frictions, prev_obs, prev_info = [], None, None
+        first = [True] * n
+        done = [False] * n
+        step_i = 0
         # Same loop as sim_recorder.py: decide from the previous step's obs/info; step 0 = idle.
         for step_i in range(MAX_STEPS_PER_RACE):
             if prev_obs is not None:
-                speed, steer = compare(agent, ref, prev_obs, prev_info, first, f"race {race} step {step_i}")
-                first = False
-                E.apply_action(0, speed, steer)
+                for c in range(n):
+                    if done[c]:
+                        continue
+                    assert prev_obs[c]["agent_id"] == c
+                    speed, steer = compare(agents[c], refs[c], prev_obs[c], prev_info, first[c],
+                                           f"race {race} car {c} step {step_i}")
+                    first[c] = False
+                    E.apply_action(c, speed, steer)
+                total += 1
             E.simulation_step()
             prev_info = E.get_step_info()
-            prev_obs = E.get_obs(0)
+            prev_obs = [E.get_obs(c) for c in range(n)]
             frictions.append(prev_info["friction_current"])
-            status, laps = prev_info["agent_status"][0], prev_obs["lap_count"]
-            if status != 1 or laps >= LAPS:
+            for c in range(n):
+                if prev_obs[c]["lap_count"] >= LAPS and not done[c]:
+                    E._get_sim()._finish(c)
+                    done[c] = True
+                done[c] = done[c] or prev_info["agent_status"][c] != 1
+            if all(done):
                 break
-        total += step_i
-        end = "finished" if laps >= LAPS else ("DNF" if status == 0 else "step limit")
-        print(f"       race {race}: {track:9s} {step_i + 1:4d} steps, {laps} laps, {end:10s} "
+        ends = []
+        for c in range(n):
+            laps, status = prev_obs[c]["lap_count"], prev_info["agent_status"][c]
+            ends.append(f"car {c}: {laps} laps " + ("finished" if laps >= LAPS else
+                                                    "DNF" if status == 0 else "step limit"))
+        print(f"       race {race}: {track:9s} {step_i + 1:4d} steps, {', '.join(ends)}, "
               f"friction {min(frictions):.2f}..{max(frictions):.2f}")
-    print(f"[PASS] 3. real simulator: {total} steps, inputs and outputs identical at every step")
+    print(f"[PASS] 3. real simulator: {total} car-steps, inputs and outputs identical at every step")
 
 
 def check_synthetic(sub: Path) -> None:
@@ -138,15 +158,27 @@ def check_synthetic(sub: Path) -> None:
     for i, sc in enumerate(step_counts):
         lidar = rng.uniform(0.0, 20.0, 100).astype(np.float32)
         lidar[rng.integers(0, 100, 3)] = rng.choice([np.nan, np.inf, -np.inf, -1.0], 3)
-        obs = {"lidar": lidar, "velocity": float(rng.uniform(-5, 15)),
+        car = int(rng.integers(0, 4))
+        obs = {"agent_id": car, "lidar": lidar, "velocity": float(rng.uniform(-5, 15)),
                "steering": float(rng.uniform(-1, 1)), "progress": 0.0, "lap_count": 0}
-        info = {"step_count": sc}
+        deltas = {k: float(rng.normal(0, 0.003)) for k in range(4)}
+        if rng.random() < 0.05:
+            deltas[car] = float("nan")
+        info = {"step_count": sc, "progress_delta": deltas}
+        if rng.random() < 0.05:
+            del info["progress_delta"]                    # sometimes missing entirely
         if rng.random() < 0.9:                            # sometimes friction is missing
             info["friction_current"] = float(rng.uniform(0.5, 1.2))
         new_race = prev is None or sc <= 1 or sc <= prev
         compare(agent, ref, obs, info, new_race, f"synthetic {i}")
+        if hasattr(F, "progress_feature"):                # v2 input: OUR car, fixed scale
+            d = info.get("progress_delta", {}).get(car, 0.0)
+            want = 0.0 if not np.isfinite(d) else float(np.clip(d * F.PROGRESS_SCALE, -1, 1))
+            got = agent.last_input[-F.FRAME_SIZE + F.LIDAR_RAYS_OUT + 3]
+            assert np.isclose(got, want, atol=1e-6), f"synthetic {i}: progress input {got} != {want}"
         prev = sc
-    print(f"[PASS] 4. synthetic stress test: {len(step_counts)} steps, 3 race starts, identical")
+    print(f"[PASS] 4. synthetic stress test: {len(step_counts)} steps, 3 race starts, random car ids, "
+          f"identical; progress input = own car's delta x {getattr(F, 'PROGRESS_SCALE', '-')}")
 
 
 def main() -> None:

@@ -29,6 +29,13 @@ import env as R
 import weather
 
 FULL_WEATHER = weather.WeatherConfig()
+# The 3 weather presets used everywhere (training curriculum, model selection, exam).
+WEATHER_PRESETS = {
+    "dry": weather.WeatherConfig.dry(),                                   # always dry, clean LiDAR
+    "light": weather.WeatherConfig(start_dry=True, friction_range=(0.85, 1.0),
+                                   noise_range=(0.001, 0.02)),            # a little rain
+    "full": FULL_WEATHER,                                                 # tournament ranges
+}
 REQUIRED_LAPS = 3
 
 
@@ -66,6 +73,9 @@ def _summarize(track: str, info: dict) -> dict:
         "avg_speed_mps": info["distance_m"] / max(secs, 1e-6),
         "wall_hits": info["wall_hits"],
         "return": info["episode_reward"],
+        "reverse_share": info["reverse_share"],
+        "reverse_free_share": info["reverse_free_share"],
+        "wrong_way_events": info["wrong_way_events"],
     }
 
 
@@ -75,18 +85,42 @@ def summary(results: list[dict]) -> dict:
         "race_share": float(np.mean([r["race_share"] for r in results])),
         "avg_speed_mps": float(np.mean([r["avg_speed_mps"] for r in results])),
         "wall_hits": float(np.mean([r["wall_hits"] for r in results])),
+        "stagnation_rate": float(np.mean([r["end_reason"] == "stagnation" for r in results])),
+        "reverse_share": float(np.mean([r["reverse_share"] for r in results])),
+        "reverse_free_share": float(np.mean([r["reverse_free_share"] for r in results])),
+        "wrong_way_events": float(np.mean([r["wrong_way_events"] for r in results])),
     }
 
 
 def print_table(results: list[dict]) -> None:
-    print(f"{'track':14s} {'end':11s} {'laps':>4s} {'race %':>7s} {'time s':>7s} {'m/s':>5s} {'walls':>5s}")
+    print(f"{'track':14s} {'end':11s} {'laps':>4s} {'race %':>7s} {'time s':>7s} {'m/s':>5s} {'walls':>5s}"
+          f" {'rev %':>6s} {'wrong-way':>9s}")
     for r in results:
         print(f"{r['track']:14s} {r['end_reason']:11s} {r['laps']:4d} {100 * r['race_share']:6.0f}% "
-              f"{r['time_s']:7.1f} {r['avg_speed_mps']:5.2f} {r['wall_hits']:5d}")
+              f"{r['time_s']:7.1f} {r['avg_speed_mps']:5.2f} {r['wall_hits']:5d}"
+              f" {100 * r['reverse_share']:5.1f}% {r['wrong_way_events']:9d}")
+    print()
+    groups = [("all tracks", results)]
+    if any(r["track"] in R.EVAL_MAPS for r in results):
+        # The model-selection tracks (env.EVAL_MAPS) are also unseen tracks. A model picked
+        # for doing well on them is flattered there, so the FAIR score excludes them.
+        groups += [(f"without the {len(R.EVAL_MAPS)} selection tracks (FAIR)",
+                    [r for r in results if r["track"] not in R.EVAL_MAPS]),
+                   ("selection tracks only", [r for r in results if r["track"] in R.EVAL_MAPS])]
+    for name, group in groups:
+        if group:
+            print(f"[{name}: {len(group)} races]")
+            _print_summary(group)
+
+
+def _print_summary(results: list[dict]) -> None:
     s = summary(results)
-    print(f"\nfinished {100 * s['finish_rate']:.0f}% of races | average share of the race completed "
+    print(f"finished {100 * s['finish_rate']:.0f}% of races | average share of the race completed "
           f"{100 * s['race_share']:.0f}% | avg speed {s['avg_speed_mps']:.2f} m/s | "
-          f"wall hits/race {s['wall_hits']:.1f}")
+          f"wall hits/race {s['wall_hits']:.1f} | stagnation DNFs {100 * s['stagnation_rate']:.0f}% | "
+          f"reversing {100 * s['reverse_share']:.1f}% of the time "
+          f"({100 * s['reverse_free_share']:.1f}% with a free road) | "
+          f"wrong-way events/race {s['wrong_way_events']:.2f}")
 
 
 def main():
@@ -97,7 +131,7 @@ def main():
                    help="track names, or 'unseen' (20 never-trained tracks), 'train', 'all'")
     p.add_argument("--random", type=int, default=0, help="instead: N tracks drawn at random among the unseen ones")
     p.add_argument("--races", type=int, default=1, help="races per track (each with different weather)")
-    p.add_argument("--weather", choices=["dry", "full"], default="full")
+    p.add_argument("--weather", choices=list(WEATHER_PRESETS), default="full")
     p.add_argument("--seed", type=int, default=1000)
     p.add_argument("--csv", default=None)
     args = p.parse_args()
@@ -107,7 +141,7 @@ def main():
         maps = list(np.random.default_rng(args.seed).choice(R.UNSEEN_MAPS, args.random, replace=False))
     else:
         maps = [m for name in args.maps for m in groups.get(name, [name])]
-    cfg = FULL_WEATHER if args.weather == "full" else weather.WeatherConfig.dry()
+    cfg = WEATHER_PRESETS[args.weather]
 
     model = PPO.load(args.checkpoint, device="cpu")
     vec = make_eval_vec(maps, cfg)
