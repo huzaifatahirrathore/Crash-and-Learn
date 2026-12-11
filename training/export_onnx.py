@@ -8,7 +8,7 @@ A PPO policy holds three things: the actor (obs -> mean action), a learned
 guess, with no dice rolls, so we export ONLY:
 
     obs (1 x OBS_SIZE float32)  ->  actor MLP  ->  mean action  ->  clip to [-1, 1]  ->  action (1 x 2 float32)
-    (OBS_SIZE from features.py: 123 for driver1 v1, 126 for v2)
+    (OBS_SIZE from features.py: 123 for driver1 v1, 126 for v2, 138 for v3)
 
 This is exactly what SB3's `model.predict(obs, deterministic=True)` does, so we
 check the ONNX file against SB3 itself, not just against our own wrapper.

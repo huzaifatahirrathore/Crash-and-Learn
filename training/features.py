@@ -6,15 +6,19 @@ rejects any other import in agent.py (even `import features` or `import collecti
 so the code below is copied verbatim into agent.py. Training (env.py) and racing
 (agent.py) therefore preprocess identically: same numbers in, same decisions out.
 
-Per step, one FRAME of 42 numbers:
+Per step, one FRAME of 46 numbers:
     [ 0..35]  LiDAR, 100 rays -> 36 sectors (min-pooled), 0 = touching, 1 = 15 m or more
     [36]      speed      / 10            -> -0.2 .. 1
     [37]      steering   / 0.4189        -> -1 .. 1
     [38]      friction   (0.7..1.0)      -> 0 .. 1
     [39]      progress along the track this step x 300 -> + right way, - wrong way (v2)
-    [40..41]  previous action (policy output, already in -1 .. 1)
-The network input is the last 3 frames, oldest first: 3 x 42 = 126 numbers.
+    [40..43]  RAW centre rays 48..51 (+-5.4 deg around straight ahead) / 15, NOT pooled (v3)
+    [44..45]  previous action (policy output, already in -1 .. 1)
+The network input is the last 3 frames, oldest first: 3 x 46 = 138 numbers.
 
+Version 3 (driver1 v3) added [40..43]: the min-pooled front sectors (10 deg wide) report
+the side walls at ~7 m on every straight, hiding how far the road ahead is really clear
+(analysis of the v2 failures, docs/part1_training.md).
 Version 2 (driver1 v2) added [39] and allowed a small reverse (speed -2 .. 10 m/s).
 driver1 v1 used 41-number frames and speed 1 .. 10 m/s (git tag driver1-v1).
 """
@@ -42,9 +46,13 @@ ACTION_DIM = 2               # (speed command, steering command), both in [-1, 1
 SPEED_MIN_CMD = -2.0         # m/s, small reverse to back away from a wall (simulator limit: -2)
 SPEED_MAX_CMD = 10.0         # m/s
 
+# Raw rays kept unpooled, for the look-ahead (v3). Ray i points at -178.2 + 3.6*i deg, so
+# rays 49/50 are +-1.8 deg (they see the whole straight) and 48/51 are +-5.4 deg.
+CENTRE_RAYS = (48, 49, 50, 51)
+
 STACK_SIZE = 3               # frames remembered (current + 2 previous)
-FRAME_SIZE = LIDAR_RAYS_OUT + 4 + ACTION_DIM          # 42
-OBS_SIZE = FRAME_SIZE * STACK_SIZE                    # 126
+FRAME_SIZE = LIDAR_RAYS_OUT + 4 + len(CENTRE_RAYS) + ACTION_DIM   # 46
+OBS_SIZE = FRAME_SIZE * STACK_SIZE                                # 138
 
 # Sector boundaries for min-pooling 100 rays into 36 sectors (2 or 3 rays each).
 # Rays are symmetric around straight ahead (between rays 49 and 50): ray i mirrors ray 99-i.
@@ -70,6 +78,19 @@ def lidar_features(scan) -> np.ndarray:
     return (pooled / LIDAR_MAX_M).astype(np.float32)
 
 
+def centre_features(scan) -> np.ndarray:
+    """The 4 rays around straight ahead, raw (not pooled), in [0, 1]: how far the road is clear.
+
+    Min-pooling keeps the closest ray of each 10-degree sector: on a straight, the edge ray of
+    the front sectors hits the SIDE wall ~7 m away, so the pooled value says "wall at 7 m" on
+    every straight. These raw rays read 15 m (1.0) on a straight and drop as a corner comes.
+    """
+    s = np.asarray(scan, dtype=np.float32).reshape(-1)
+    c = s[list(CENTRE_RAYS)]
+    c = np.nan_to_num(c, nan=LIDAR_MAX_M, posinf=LIDAR_MAX_M, neginf=0.0)
+    return (np.clip(c, 0.0, LIDAR_MAX_M) / LIDAR_MAX_M).astype(np.float32)
+
+
 def progress_feature(obs: dict, info: dict) -> float:
     """OUR car's progress this step, scaled to about [-1, 1]: + right way, - wrong way.
 
@@ -85,7 +106,7 @@ def progress_feature(obs: dict, info: dict) -> float:
 
 
 def build_frame(obs: dict, info: dict, prev_action) -> np.ndarray:
-    """One time step -> 42 float32 numbers, all roughly in [-1, 1]."""
+    """One time step -> 46 float32 numbers, all roughly in [-1, 1]."""
     lidar = lidar_features(obs["lidar"])
 
     speed = float(np.clip(obs["velocity"], SPEED_OBS_MIN, SPEED_OBS_MAX)) / SPEED_SCALE
@@ -103,7 +124,9 @@ def build_frame(obs: dict, info: dict, prev_action) -> np.ndarray:
     frame[LIDAR_RAYS_OUT + 1] = steer
     frame[LIDAR_RAYS_OUT + 2] = friction
     frame[LIDAR_RAYS_OUT + 3] = progress_feature(obs, info)
-    frame[LIDAR_RAYS_OUT + 4:] = prev
+    c0 = LIDAR_RAYS_OUT + 4
+    frame[c0:c0 + len(CENTRE_RAYS)] = centre_features(obs["lidar"])
+    frame[c0 + len(CENTRE_RAYS):] = prev
     return frame
 
 

@@ -290,7 +290,8 @@ def main():
               "curriculum": CURRICULUM if curriculum else None,
               "eval_weathers": EVAL_WEATHERS,
               "features": {"obs_size": F.OBS_SIZE, "speed_min_cmd": F.SPEED_MIN_CMD,
-                           "progress_scale": F.PROGRESS_SCALE},
+                           "progress_scale": F.PROGRESS_SCALE,
+                           "centre_rays": F.CENTRE_RAYS},
               "max_episode_steps": R.MAX_EPISODE_STEPS}
     with open(os.path.join(run_dir, "config.json"), "w") as f:
         json.dump(config, f, indent=2, default=str)

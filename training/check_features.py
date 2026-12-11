@@ -58,6 +58,27 @@ def check_min_pooling():
           f"(averaging would say {mean_would_be:.1f} m and hide it): OK")
 
 
+def check_centre_rays():
+    # A straight 2.4 m wide: the side walls are 1.2 m away, so a ray at angle a hits them
+    # at 1.2 / sin(a) (capped at 15 m). This is what the car sees on a real straight.
+    ang = np.radians(-178.2 + 3.6 * np.arange(100))
+    scan = np.minimum(1.2 / np.maximum(np.abs(np.sin(ang)), 1e-6), 15.0).astype(np.float32)
+    scan[np.cos(ang) < 0] = 15.0                       # behind: open (not what we test)
+    pooled = F.lidar_features(scan) * F.LIDAR_MAX_M
+    centre = F.centre_features(scan) * F.LIDAR_MAX_M
+    assert pooled[17] < 8 and pooled[18] < 8, "pooled front sectors should see the side walls"
+    assert centre[1] == 15.0 and centre[2] == 15.0, "rays 49/50 should see the whole straight"
+    f = F.build_frame({"lidar": scan, "velocity": 5.0, "steering": 0.0}, {}, [0, 0])
+    c0 = F.LIDAR_RAYS_OUT + 4
+    assert np.allclose(f[c0:c0 + 4], centre / 15) and F.FRAME_SIZE == 46 and F.OBS_SIZE == 138
+    bad = scan.copy()
+    bad[49], bad[50] = np.nan, np.inf
+    assert np.all(np.isfinite(F.centre_features(bad))) and F.centre_features(bad).max() <= 1.0
+    print(f"3b) straight 2.4 m wide: pooled front sectors say {pooled[17]:.1f} / {pooled[18]:.1f} m, "
+          f"raw centre rays 48-51 say {' / '.join(f'{c:.1f}' for c in centre)} m -> the straight is visible; "
+          f"in frame at [{c0}..{c0 + 3}], NaN/inf safe: OK")
+
+
 def check_extremes():
     from agent_loader import create_dummy_obs, create_dummy_info
     obs, info = create_dummy_obs(), create_dummy_info()
@@ -164,6 +185,7 @@ if __name__ == "__main__":
     check_imports()
     check_sectors()
     check_min_pooling()
+    check_centre_rays()
     check_extremes()
     check_frame_stack()
     check_action_mapping()

@@ -5,7 +5,7 @@ The AI (policy) and this environment talk in a loop, 20 times per simulated seco
     obs, reward, ... = env.step(action)       # "here is what I do" -> "here is what happened"
 
 This file decides:
-  * WHAT the AI sees      -> features.py (126 numbers, shared with agent.py)
+  * WHAT the AI sees      -> features.py (138 numbers, shared with agent.py)
   * WHAT the AI can do    -> 2 numbers in [-1, 1]: speed (-2..10 m/s) and steering (features.action_to_controls)
   * WHAT counts as good   -> the reward (REWARD_WEIGHTS)
   * WHEN a race stops     -> terminated (crash / DNF / finished) or truncated (time limit)
@@ -135,7 +135,7 @@ class RacingEnv(gym.Env):
         self.max_steps = int(max_steps)
         self.w = dict(REWARD_WEIGHTS, **(reward_weights or {}))
 
-        # What the AI sees: 126 numbers, roughly in [-1, 1].
+        # What the AI sees: 138 numbers, roughly in [-1, 1].
         self.observation_space = gym.spaces.Box(-1.0, 1.0, shape=(F.OBS_SIZE,), dtype=np.float32)
         # What the AI does: [speed, steering], each in [-1, 1].
         self.action_space = gym.spaces.Box(-1.0, 1.0, shape=(F.ACTION_DIM,), dtype=np.float32)
